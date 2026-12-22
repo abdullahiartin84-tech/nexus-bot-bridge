@@ -1,109 +1,75 @@
-const http = require('http');
+const express = require("express");
+const cors = require("cors");
 
-// تنظیمات از متغیرهای محیطی (در پنل هاست ابری وارد می‌کنید)
-const BOT_TOKEN = process.env.BOT_TOKEN || '';
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || '';
-const PORT = process.env.PORT || 3000;
+const app = express();
+app.use(cors());
+app.use(express.json());
 
-if (!BOT_TOKEN) {
-  console.error('❌ خطا: BOT_TOKEN تنظیم نشده است.');
-}
+const BOT_TOKEN = process.env.BOT_TOKEN || "";
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "";
 
-// ارسال پیام به تلگرام
+let config = { token: BOT_TOKEN, chatId: ADMIN_CHAT_ID };
+let latestState = {};
+let commands = [];
+let nextCmdId = 1;
+
 async function sendTelegramMessage(chatId, text) {
-  const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+  const token = config.token || BOT_TOKEN;
+  if (!token || !chatId) {
+    return { ok: false, error: "BOT_TOKEN یا ADMIN_CHAT_ID تنظیم نشده" };
+  }
+  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text })
   });
   return res.json();
 }
 
-// گوش دادن به پیام‌های /start و دستورات ادمین (Long Polling)
-let lastUpdateId = 0;
-async function pollUpdates() {
-  if (!BOT_TOKEN) return;
-  try {
-    const url = `https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?offset=${lastUpdateId + 1}&timeout=25`;
-    const res = await fetch(url);
-    const data = await res.json();
+app.get("/", (req, res) => {
+  res.json({ ok: true, service: "nexus-bot-bridge" });
+});
 
-    if (data.ok && Array.isArray(data.result)) {
-      for (const update of data.result) {
-        lastUpdateId = update.update_id;
-        const msg = update.message;
-        if (!msg || !msg.text) continue;
+app.post("/api/config", (req, res) => {
+  config = { ...config, ...req.body };
+  res.json({ ok: true });
+});
 
-        const chatId = String(msg.chat.id);
-        const text = msg.text.trim();
+app.post("/api/state", (req, res) => {
+  latestState = req.body || {};
+  res.json({ ok: true });
+});
 
-        if (text === '/start') {
-          await sendTelegramMessage(
-            chatId,
-            `✅ ربات متصل است.\n\n<b>Chat ID شما:</b> <code>${chatId}</code>\nبرای دریافت اعلان سفارش‌ها، این عدد را در بخش ADMIN_CHAT_ID ثبت کنید.`
-          );
-        }
-      }
+app.get("/api/commands", (req, res) => {
+  const after = Number(req.query.after || 0);
+  res.json({
+    ok: true,
+    commands: commands.filter((c) => c.id > after)
+  });
+});
+
+app.post("/api/commands", async (req, res) => {
+  const payload = req.body || {};
+  const text = String(payload.text || payload.message || "").trim();
+  if (!text) {
+    return res.status(400).json({ ok: false, error: "Empty command" });
+  }
+
+  const item = { id: nextCmdId++, text };
+  commands.push(item);
+
+  const targetChatId = payload.chatId || config.chatId || ADMIN_CHAT_ID;
+  let telegramResult = null;
+  if (targetChatId && (config.token || BOT_TOKEN)) {
+    try {
+      telegramResult = await sendTelegramMessage(targetChatId, text);
+    } catch (err) {
+      telegramResult = { ok: false, error: err.message };
     }
-  } catch (err) {
-    console.error('خطای Polling:', err.message);
-  } finally {
-    setTimeout(pollUpdates, 1500);
-  }
-}
-
-// سرور HTTP برای ارتباط با سایت (index.html)
-const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
-    return;
   }
 
-  // چک سلامت سرور
-  if (req.method === 'GET' && req.url === '/') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, status: 'Nexus Bot bridge is running' }));
-    return;
-  }
-
-  // دریافت اعلان سفارش از سایت و ارسال به تلگرام ادمین
-  if (req.method === 'POST' && req.url === '/notify') {
-    let body = '';
-    req.on('data', chunk => (body += chunk));
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const targetChatId = payload.chatId || ADMIN_CHAT_ID;
-        const message = payload.message || 'اعلان جدید از سایت';
-
-        if (!BOT_TOKEN || !targetChatId) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: 'BOT_TOKEN یا ADMIN_CHAT_ID تنظیم نشده' }));
-          return;
-        }
-
-        const tgResult = await sendTelegramMessage(targetChatId, message);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: tgResult.ok, result: tgResult }));
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: e.message }));
-      }
-    });
-    return;
-  }
-
-  res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+  res.json({ ok: true, command: item, telegram: telegramResult });
 });
 
-server.listen(PORT, () => {
-  console.log(`✅ سرور پل تلگرام روی پورت ${PORT} اجرا شد.`);
-  pollUpdates();
-});
+const PORT = process.env.PORT || 8080;
+app.listen(PORT, () => console.log(`Bridge running on ${PORT}`));
