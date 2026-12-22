@@ -5,25 +5,31 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const BOT_TOKEN = process.env.BOT_TOKEN || "";
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "";
+const BOT_TOKEN = (process.env.BOT_TOKEN || "").trim();
+const ADMIN_CHAT_ID = (process.env.ADMIN_CHAT_ID || "").trim();
 
 let config = { token: BOT_TOKEN, chatId: ADMIN_CHAT_ID };
 let latestState = {};
 let commands = [];
 let nextCmdId = 1;
+let lastNotifiedOrderKey = "";
 
 async function sendTelegramMessage(chatId, text) {
-  const token = config.token || BOT_TOKEN;
-  if (!token || !chatId) {
-    return { ok: false, error: "BOT_TOKEN یا ADMIN_CHAT_ID تنظیم نشده" };
+  const token = (config.token || BOT_TOKEN || "").trim();
+  const target = String(chatId || "").trim();
+
+  if (!token || !target) {
+    return { ok: false, error: "BOT_TOKEN or ADMIN_CHAT_ID is missing" };
   }
+
   const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text })
+    body: JSON.stringify({ chat_id: target, text })
   });
-  return res.json();
+
+  const data = await res.json().catch(() => ({}));
+  return { httpStatus: res.status, ...data };
 }
 
 app.get("/", (req, res) => {
@@ -31,13 +37,44 @@ app.get("/", (req, res) => {
 });
 
 app.post("/api/config", (req, res) => {
-  config = { ...config, ...req.body };
-  res.json({ ok: true });
+  const body = req.body || {};
+  const nextToken = String(body.token || "").trim();
+  const nextChatId = String(body.chatId || "").trim();
+
+  config = {
+    token: nextToken || config.token || BOT_TOKEN,
+    chatId: nextChatId || config.chatId || ADMIN_CHAT_ID
+  };
+
+  res.json({ ok: true, hasToken: Boolean(config.token), chatId: config.chatId });
 });
 
-app.post("/api/state", (req, res) => {
+app.post("/api/state", async (req, res) => {
   latestState = req.body || {};
-  res.json({ ok: true });
+  const orders = Array.isArray(latestState.orders) ? latestState.orders : [];
+  const latestOrder = orders[0];
+  const targetChatId = config.chatId || ADMIN_CHAT_ID;
+
+  let telegramResult = null;
+  if (latestOrder) {
+    const orderKey = `${latestOrder.id || ""}_${latestOrder.status || ""}`;
+    if (orderKey && orderKey !== lastNotifiedOrderKey) {
+      lastNotifiedOrderKey = orderKey;
+      const text = [
+        `سفارش جدید #${latestOrder.id || "-"}`,
+        `وضعیت: ${latestOrder.status || "-"}`,
+        `آیتم: ${latestOrder.title || latestOrder.item || "-"}`
+      ].join("\n");
+
+      try {
+        telegramResult = await sendTelegramMessage(targetChatId, text);
+      } catch (err) {
+        telegramResult = { ok: false, error: err.message };
+      }
+    }
+  }
+
+  res.json({ ok: true, telegram: telegramResult });
 });
 
 app.get("/api/commands", (req, res) => {
@@ -60,12 +97,11 @@ app.post("/api/commands", async (req, res) => {
 
   const targetChatId = payload.chatId || config.chatId || ADMIN_CHAT_ID;
   let telegramResult = null;
-  if (targetChatId && (config.token || BOT_TOKEN)) {
-    try {
-      telegramResult = await sendTelegramMessage(targetChatId, text);
-    } catch (err) {
-      telegramResult = { ok: false, error: err.message };
-    }
+
+  try {
+    telegramResult = await sendTelegramMessage(targetChatId, text);
+  } catch (err) {
+    telegramResult = { ok: false, error: err.message };
   }
 
   res.json({ ok: true, command: item, telegram: telegramResult });
